@@ -266,6 +266,7 @@ def save_checkpoint(
     is_fsdp: bool = False,
     config: Optional[Dict[str, Any]] = None,
     data: Optional[Dict[str, Any]] = None,
+    cond_encoder: Optional[nn.Module] = None,
 ) -> None:
     """Save checkpoint with FSDP support."""
     if is_fsdp and isinstance(model, FSDP):
@@ -278,6 +279,9 @@ def save_checkpoint(
 
         if config is not None:
             checkpoint["config"] = config
+
+        if cond_encoder is not None:
+            checkpoint["cond_encoder"] = cond_encoder.state_dict()
 
         if data is not None:
             split_info = {}
@@ -311,6 +315,9 @@ def save_checkpoint(
             if config is not None:
                 checkpoint["config"] = config
 
+            if cond_encoder is not None:
+                checkpoint["cond_encoder"] = cond_encoder.state_dict()
+
             if data is not None:
                 split_info = {}
                 if "split_info" in data:
@@ -327,6 +334,7 @@ def load_checkpoint(
     path: Path,
     model: nn.Module,
     expected_cond_mode: Optional[str] = None,
+    cond_encoder: Optional[nn.Module] = None,
 ) -> str:
     """Load checkpoint.
 
@@ -334,6 +342,7 @@ def load_checkpoint(
         path: Path to checkpoint file
         model: Model to load weights into
         expected_cond_mode: If provided, validate checkpoint cond_mode matches.
+        cond_encoder: If provided, load cond_encoder weights from checkpoint.
 
     Returns:
         cond_mode from checkpoint
@@ -367,6 +376,14 @@ def load_checkpoint(
             model.module.load_state_dict(checkpoint["model"])
         else:
             model.load_state_dict(checkpoint["model"])
+
+    if cond_encoder is not None and "cond_encoder" in checkpoint:
+        cond_encoder.load_state_dict(checkpoint["cond_encoder"])
+        if is_primary():
+            print(f"  Loaded cond_encoder weights from checkpoint")
+    elif cond_encoder is not None:
+        if is_primary():
+            print(f"  WARNING: No cond_encoder weights in checkpoint (using random init)")
 
     return checkpoint_cond_mode
 
@@ -1075,6 +1092,7 @@ def train(
                 is_fsdp=is_fsdp_wrapped,
                 config=config,
                 data=data,
+                cond_encoder=cond_encoder,
             )
         else:
             patience_counter += 1
@@ -1141,6 +1159,11 @@ def train(
                 print(f"  Test session {sess_name}: r={sess_metrics['corr']:.4f}, "
                       f"r²={sess_metrics['r2']:.4f}")
 
+    # Unwrap model for return
+    ret_model = model.module if hasattr(model, 'module') else model
+    if isinstance(ret_model, FSDP):
+        ret_model = ret_model.module if hasattr(ret_model, 'module') else ret_model
+
     return {
         "best_val_loss": best_val_loss,
         "best_epoch": best_epoch,
@@ -1148,4 +1171,6 @@ def train(
         "test_metrics": test_metrics,
         "per_session_test_metrics": per_session_test_metrics,
         "val_metrics": val_metrics if 'val_metrics' in dir() else {},
+        "model": ret_model,
+        "cond_encoder": cond_encoder if 'cond_encoder' in dir() else None,
     }

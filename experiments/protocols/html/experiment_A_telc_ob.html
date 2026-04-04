@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>experiment_A_telc_ob</title>
+
+<style>
+body { font-family: Arial, Helvetica, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 20px; line-height: 1.6; color: #333; }
+h1 { color: #1a1a2e; border-bottom: 2px solid #16213e; padding-bottom: 10px; }
+h2 { color: #16213e; border-bottom: 1px solid #ddd; padding-bottom: 5px; margin-top: 30px; }
+h3 { color: #0f3460; }
+table { border-collapse: collapse; width: 100%; margin: 15px 0; }
+th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }
+th { background-color: #16213e; color: white; }
+tr:nth-child(even) { background-color: #f9f9f9; }
+code { background: #f4f4f4; padding: 2px 6px; border-radius: 3px; font-size: 0.9em; }
+pre { background: #f4f4f4; padding: 15px; border-radius: 5px; overflow-x: auto; }
+blockquote { border-left: 4px solid #16213e; margin: 15px 0; padding: 10px 20px; background: #f9f9f9; }
+</style>
+
+</head>
+<body>
+<h1>Protocol: Experiment A — TeLC-OB Prediction Dynamics</h1>
+<h2>Abstract</h2>
+<p>This protocol tests whether a NeuroGate model trained on normal OB↔PCx recordings produces different predictions when applied to OB signals from mice with unilateral PCx silencing (TeLC) versus contralateral control OB. No new model training is performed; inference only.</p>
+<h2>Materials</h2>
+<h3>Biological Samples</h3>
+<ul>
+<li>CRCNS pcx-1 dataset, TeLC-OB condition (Bolding &amp; Franks 2018)</li>
+<li>4 recording sessions (150313, 150317, 150328, 150407)</li>
+<li>Each session: ipsilateral OB (bank1, PCx silenced) and contralateral OB (bank2, control)</li>
+<li>Odor loading: A (sessions 150313, 150317, 150328), D (session 150407)</li>
+</ul>
+<h3>Software</h3>
+<ul>
+<li>NeuroGate pretrained checkpoint: <code>pcx1_fwd/fold_0_160819_seed0</code></li>
+<li>Code: <code>telc_extractor.py</code>, <code>telc_generate_synthetic.py</code>, <code>telc_validation.py</code></li>
+</ul>
+<h2>Procedure</h2>
+<h3>Step 1: Data Extraction</h3>
+<p>1.1. For each of the 4 sessions, load both bank1 (.dat.gz) and bank2 (.dat.gz).
+1.2. Decompress and interpret as int16, reshape to (32, N) at 30kHz.
+1.3. Apply anti-aliasing lowpass filter: 4th-order Butterworth at 500 Hz, <code>sosfiltfilt</code>.
+1.4. Downsample: <code>resample_poly(data, up=1, down=30)</code> → 1kHz.
+1.5. Do NOT z-score. Save as <code>telc.npy</code> and <code>control.npy</code> (float32).
+1.6. Load respiration and trial timing from <code>.resp</code> and <code>.efd</code> files.
+1.7. Run: <code>python telc_extractor.py --dataset telc-ob --force</code></p>
+<h3>Step 2: Windowed Inference</h3>
+<p>2.1. Window each continuous signal into 4,000-sample segments (4s at 1kHz), stride 2,000 (50% overlap).
+2.2. Load pretrained OB→PCx model (3 seeds available).
+2.3. For each window: apply <code>per_channel_normalize</code> (z-score per channel), run through SpectroTemporalEncoder and NeuroGate, obtain predicted PCx signal.
+2.4. Run on BOTH telc.npy and control.npy for each session.
+2.5. Save per session: source.npy, predicted.npy, labels.npy, metadata.json.
+2.6. Also run the reverse model (PCx→OB) on the same OB inputs for comparison.
+2.7. Run: <code>python -m production.experiments.telc_generate_synthetic</code></p>
+<h3>Step 3: Compute Statistics</h3>
+<p>3.1. For each session and condition (telc vs ctrl), compute:
+   - Variance of predictions: <code>np.var(predicted)</code>
+   - Autocorrelation at lags [1, 5, 10, 25, 50, 100, 250, 500] ms
+   - Per-channel AC: <code>corrcoef(signal[c, :-lag], signal[c, lag:])</code>, averaged across channels
+3.2. Compute same statistics on source signals (OB input).
+3.3. Run: <code>python -m production.experiments.telc_validation</code></p>
+<h3>Step 4: Compare Conditions</h3>
+<p>4.1. For each lag, compute TeLC AC - Ctrl AC (the autocorrelation difference).
+4.2. Positive values mean TeLC OB has HIGHER autocorrelation = smoother/slower dynamics (PCx feedback absent → fewer fast fluctuations).
+4.3. Report per-session and mean across sessions.</p>
+<h2>Expected Results</h2>
+<ul>
+<li>Predictions from TeLC OB have higher autocorrelation (smoother) than from control OB.</li>
+<li>Mean AC difference at 100ms: +0.16 (range: +0.01 to +0.31 across sessions).</li>
+<li>Session 150328 shows strongest effect (+0.31), session 150407 (loading D) shows weakest (+0.02).</li>
+<li>Source signal AC difference is also positive (+0.05 to +0.25), confirming the input itself differs.</li>
+</ul>
+<h2>Troubleshooting</h2>
+<ul>
+<li>If predictions have unit variance (std≈1.0): preprocessing was incorrect (z-scored before downsampling). Re-extract with correct pipeline.</li>
+<li>If AC differences are near zero: verify the bank assignment (bank1=TeLC, bank2=control from ExperimentCatalog).</li>
+<li>Session 150407 uses odor loading D (different odors) which may show weaker effects.</li>
+</ul>
+</body>
+</html>

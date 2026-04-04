@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>dataset_PFC_HPC</title>
+
+<style>
+body { font-family: Arial, Helvetica, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 20px; line-height: 1.6; color: #333; }
+h1 { color: #1a1a2e; border-bottom: 2px solid #16213e; padding-bottom: 10px; }
+h2 { color: #16213e; border-bottom: 1px solid #ddd; padding-bottom: 5px; margin-top: 30px; }
+h3 { color: #0f3460; }
+table { border-collapse: collapse; width: 100%; margin: 15px 0; }
+th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }
+th { background-color: #16213e; color: white; }
+tr:nth-child(even) { background-color: #f9f9f9; }
+code { background: #f4f4f4; padding: 2px 6px; border-radius: 3px; font-size: 0.9em; }
+pre { background: #f4f4f4; padding: 15px; border-radius: 5px; overflow-x: auto; }
+blockquote { border-left: 4px solid #16213e; margin: 15px 0; padding: 10px 20px; background: #f9f9f9; }
+</style>
+
+</head>
+<body>
+<h1>Protocol: NeuroGate Training on PFC_HPC — Prefrontal Cortex ↔ Hippocampus CA1</h1>
+<h2>Abstract</h2>
+<p>This protocol describes the training and evaluation of NeuroGate for cross-regional translation between prefrontal cortex (PFC) and hippocampal CA1 using extracellular recordings from freely behaving rats. LOSO cross-validation is performed across recording sessions.</p>
+<h2>Materials</h2>
+<h3>Biological Samples</h3>
+<ul>
+<li>Rat extracellular recordings from prefrontal cortex and hippocampus CA1</li>
+<li>3 rats (EE, FF, GG) with 4-5 sessions each (13 total sessions)</li>
+<li>Task: Freely behaving (spatial navigation / decision-making paradigm)</li>
+</ul>
+<h3>Equipment</h3>
+<ul>
+<li>Recording hardware: Multi-electrode arrays</li>
+<li>PFC: 64 channels</li>
+<li>CA1: 32 channels</li>
+<li>Native sampling rate: 1,250 Hz</li>
+</ul>
+<h3>Software</h3>
+<p>Same as PCx1 protocol.</p>
+<h2>Procedure</h2>
+<h3>Step 1: Data Acquisition</h3>
+<p>1.1. Data loaded via <code>PFCAdapter</code> in <code>loso.py</code>.
+1.2. Channel layout: indices 0-63 = PFC (64 channels), indices 64-95 = CA1 (32 channels).
+1.3. Data is trial-segmented: each trial is 6,250 samples (5s at 1250Hz).</p>
+<h3>Step 2: Pathway Definition</h3>
+<p>2.1. Two directional pathways:
+   - PFC → CA1 (64 input → 32 output channels)
+   - CA1 → PFC (32 input → 64 output channels)
+2.2. Asymmetric channel counts: PFC has 2x more channels than CA1.</p>
+<h3>Step 3: Data Segmentation</h3>
+<p>3.1. Data is pre-segmented into trials (6,250 samples each).
+3.2. NOT sliding window — uses trial boundaries.
+3.3. Sampling rate: 1,250 Hz (different from other datasets at 1kHz).
+3.4. Trial labels: trial type (Right/Left turns, etc.).</p>
+<h3>Step 4: LOSO Cross-Validation Setup</h3>
+<p>4.1. LOSO across sessions: 13 folds.
+4.2. Sessions span 3 rats:
+   - Rat EE: EE.049, EE.088, EE.152, EE.165, EE.196, EE.210 (6 sessions)
+   - Rat FF: FF.103, FF.130, FF.167 (3 sessions)
+   - Rat GG: GG.063, GG.069, GG.097, GG.149 (4 sessions)
+4.3. Note: LOSO tests both inter-session AND inter-rat generalization (when test session is from a different rat than training sessions).
+4.4. 3 seeds per fold.</p>
+<h3>Step 5: Model Configuration</h3>
+<p>5.1. Same NeuroGate architecture, with:
+   - PFC→CA1: in_channels=64, out_channels=32
+   - CA1→PFC: in_channels=32, out_channels=64
+   - Sampling rate set to 1,250 Hz (affects multi-scale dilated convolution receptive fields)
+5.2. All other hyperparameters identical to ProductionConfig.</p>
+<h3>Step 6: Training</h3>
+<p>6.1. Run: <code>python -m production pfc_hpc -e 80 -b 64 --lr 1e-3</code>
+6.2. For reverse: <code>python -m production pfc_hpc --pfc-reverse</code></p>
+<h3>Step 7: Prediction Generation</h3>
+<p>7.1. Output: <code>/data/synthetic/PFC_HPC/{pathway}/fold_{n}_{session}_{split}/</code>
+7.2. Prediction windows: (N, 32 or 64, 4000) — note the output timepoints are 4000 despite 1250Hz native (due to windowing in the model).</p>
+<h3>Step 8: Evaluation</h3>
+<p>8.1. Same metrics as other protocols.</p>
+<h2>Expected Results</h2>
+<table>
+<thead>
+<tr>
+<th>Pathway</th>
+<th>Val r</th>
+<th>Val R²</th>
+<th>Test r</th>
+<th>Test R²</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>PFC→CA1</td>
+<td>0.623</td>
+<td>0.384</td>
+<td>0.670</td>
+<td>0.431</td>
+</tr>
+<tr>
+<td>CA1→PFC</td>
+<td>0.550</td>
+<td>0.301</td>
+<td>0.560</td>
+<td>0.314</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>PFC→CA1 is stronger than CA1→PFC (PFC has more channels = more information)</li>
+<li>Test r &gt; Val r for PFC→CA1: some rats generalize very well</li>
+<li>High variance across sessions (some sessions r&gt;0.8, others r&lt;0.3)</li>
+</ul>
+<h3>Baseline Comparison (single-source)</h3>
+<table>
+<thead>
+<tr>
+<th>Method</th>
+<th>PFC→CA1 test r</th>
+<th>CA1→PFC test r</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>NeuroGate</td>
+<td>0.670</td>
+<td>0.560</td>
+</tr>
+<tr>
+<td>Ridge</td>
+<td>0.193</td>
+<td>0.161</td>
+</tr>
+<tr>
+<td>Wiener</td>
+<td>0.392</td>
+<td>0.388</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>NeuroGate dramatically outperforms linear baselines on this dataset</li>
+<li>Ridge collapses (r~0.16-0.19): 64-channel input with limited training data causes severe overfitting</li>
+<li>Wiener moderate (r~0.39): frequency-domain filtering captures some structure</li>
+</ul>
+<h2>Troubleshooting</h2>
+<ul>
+<li>Ridge/Wiener fail on PFC_HPC due to high dimensionality (64 PFC channels) with limited windows (~19-53 per test session)</li>
+<li>Different sampling rate (1250Hz vs 1000Hz): ensure model's <code>sampling_rate</code> parameter is set correctly — affects the receptive field of multi-scale dilated convolutions</li>
+<li>Small test sets (19-53 windows) lead to noisy per-session metrics</li>
+</ul>
+</body>
+</html>

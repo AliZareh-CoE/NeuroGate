@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>experiment_B_telc_pcx</title>
+
+<style>
+body { font-family: Arial, Helvetica, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 20px; line-height: 1.6; color: #333; }
+h1 { color: #1a1a2e; border-bottom: 2px solid #16213e; padding-bottom: 10px; }
+h2 { color: #16213e; border-bottom: 1px solid #ddd; padding-bottom: 5px; margin-top: 30px; }
+h3 { color: #0f3460; }
+table { border-collapse: collapse; width: 100%; margin: 15px 0; }
+th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }
+th { background-color: #16213e; color: white; }
+tr:nth-child(even) { background-color: #f9f9f9; }
+code { background: #f4f4f4; padding: 2px 6px; border-radius: 3px; font-size: 0.9em; }
+pre { background: #f4f4f4; padding: 15px; border-radius: 5px; overflow-x: auto; }
+blockquote { border-left: 4px solid #16213e; margin: 15px 0; padding: 10px 20px; background: #f9f9f9; }
+</style>
+
+</head>
+<body>
+<h1>Protocol: Experiment B — TeLC-PCX Prediction Dynamics</h1>
+<h2>Abstract</h2>
+<p>This protocol tests whether a NeuroGate PCx→OB model produces different predictions when applied to TeLC-silenced PCx versus contralateral control PCx. Complements Experiment A by examining the source region directly.</p>
+<h2>Materials</h2>
+<h3>Biological Samples</h3>
+<ul>
+<li>CRCNS pcx-1 dataset, TeLC-PCX condition</li>
+<li>8 recording sessions (150220, 150221, 150223, 150312, 150327, 150403, 150406, 150812)</li>
+<li>bank1 = TeLC-infected PCx, bank2 = contralateral control PCx</li>
+<li>6 sessions have both banks; 2 sessions (150220, 150223) have TeLC bank only</li>
+</ul>
+<h3>Software</h3>
+<ul>
+<li>Pretrained PCx→OB checkpoint: <code>pcx1_rev/fold_0_160819_seed0</code></li>
+<li>Code: <code>telc_extractor.py</code>, <code>telc_generate_synthetic.py</code></li>
+</ul>
+<h2>Procedure</h2>
+<h3>Step 1: Data Extraction</h3>
+<p>1.1. Same preprocessing as Experiment A (lowpass 500Hz + resample_poly to 1kHz, no z-score).
+1.2. Run: <code>python telc_extractor.py --dataset telc-pcx --force</code></p>
+<h3>Step 2: Windowed Inference</h3>
+<p>2.1. Window into 4,000-sample segments, stride 2,000.
+2.2. Load pretrained PCx→OB model.
+2.3. Run inference on both TeLC PCx and control PCx.
+2.4. Save predictions.
+2.5. Run: <code>python -m production.experiments.telc_generate_synthetic</code></p>
+<h3>Step 3: Compute and Compare Statistics</h3>
+<p>3.1. Same AC and variance metrics as Experiment A.
+3.2. Compare TeLC PCx predictions vs control PCx predictions.</p>
+<h2>Expected Results</h2>
+<ul>
+<li>Mixed effects: AC difference at 100ms ranges from -0.09 to +0.21 across sessions.</li>
+<li>Less consistent than Experiment A.</li>
+<li>Interpretation: TeLC disrupts PCx recurrent circuits in complex ways — some aspects of PCx activity become simpler, others become more disorganized.</li>
+</ul>
+<h2>Troubleshooting</h2>
+<ul>
+<li>Sessions 150220 and 150223 lack control bank — report TeLC only, no within-session comparison.</li>
+<li>If results are inconsistent across sessions: this is expected. PCx silencing affects PCx's own dynamics differently depending on the specific circuit disruption.</li>
+</ul>
+</body>
+</html>

@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>experiment_C_thy1_direct</title>
+
+<style>
+body { font-family: Arial, Helvetica, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 20px; line-height: 1.6; color: #333; }
+h1 { color: #1a1a2e; border-bottom: 2px solid #16213e; padding-bottom: 10px; }
+h2 { color: #16213e; border-bottom: 1px solid #ddd; padding-bottom: 5px; margin-top: 30px; }
+h3 { color: #0f3460; }
+table { border-collapse: collapse; width: 100%; margin: 15px 0; }
+th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }
+th { background-color: #16213e; color: white; }
+tr:nth-child(even) { background-color: #f9f9f9; }
+code { background: #f4f4f4; padding: 2px 6px; border-radius: 3px; font-size: 0.9em; }
+pre { background: #f4f4f4; padding: 15px; border-radius: 5px; overflow-x: auto; }
+blockquote { border-left: 4px solid #16213e; margin: 15px 0; padding: 10px 20px; background: #f9f9f9; }
+</style>
+
+</head>
+<body>
+<h1>Protocol: Experiment C — THY1-TeLC Direct Cross-Strain Inference</h1>
+<h2>Abstract</h2>
+<p>This protocol applies the Simul-trained NeuroGate model (wildtype mice) directly to THY1-TeLC recordings (Thy1-Cre transgenic mice) without fine-tuning. Both OB and PCx are recorded simultaneously, enabling computation of Pearson r between predictions and ground truth. Tests cross-strain generalization.</p>
+<h2>Materials</h2>
+<h3>Biological Samples</h3>
+<ul>
+<li>CRCNS pcx-1 dataset, THY1-TeLC condition</li>
+<li>Mouse line: Thy1-Cre (transgenic, different from Simul wildtype)</li>
+<li>23 recordings total:</li>
+<li>8 Control (C): intact OB↔PCx, both recorded</li>
+<li>15 TeLC (T): PCx output silenced, both recorded</li>
+<li>Each recording: ~6-12 minutes, both OB (32ch) and PCx (32ch)</li>
+</ul>
+<h3>Software</h3>
+<ul>
+<li>Pretrained checkpoints: <code>pcx1_fwd</code> (OB→PCx) and <code>pcx1_rev</code> (PCx→OB)</li>
+<li>Code: <code>telc_full_analysis.py</code></li>
+</ul>
+<h2>Procedure</h2>
+<h3>Step 1: Data Extraction</h3>
+<p>1.1. THY1-TeLC raw data is in <code>.dat</code> format (uncompressed, inside <code>.tar.gz</code> archives per date).
+1.2. For each date, extract the tar.gz if not already done.
+1.3. Parse ExperimentCatalog_THY1-TeLC.txt to determine bank→region mapping (B=OB, P=PCx) and condition (C/T) for each recording.
+1.4. Load each bank's .dat file: interpret as int16, reshape to (32, N) at 30kHz.
+1.5. Apply lowpass 500Hz + resample_poly to 1kHz. No z-score.
+1.6. Truncate OB and PCx to same length (min of both).
+1.7. Save OB.npy and PCx.npy per recording.
+1.8. Run: <code>python -m production.experiments.telc_full_analysis</code> (extraction section)</p>
+<h3>Step 2: Windowed Inference</h3>
+<p>2.1. Window both OB and PCx into 4,000-sample segments, stride 2,000.
+2.2. For OB→PCx: source=OB windows, target=PCx windows.
+2.3. For PCx→OB: source=PCx windows, target=OB windows.
+2.4. Load pretrained model (seed0), run inference.
+2.5. Save source.npy, predicted.npy, target.npy, labels.npy, metadata.json per recording.</p>
+<h3>Step 3: Evaluation</h3>
+<p>3.1. Compute Pearson r between predicted and target (pooled across channels and time).
+3.2. Note: R² is NOT meaningful in this experiment due to scale mismatch.
+   - Model outputs z-scored predictions (trained with per_channel_normalize).
+   - Targets are in raw scale (no z-scoring at preprocessing).
+   - To fix: z-score targets at evaluation time. This was done in Experiment D.
+3.3. Report Pearson r per recording, grouped by condition (Control vs TeLC).</p>
+<h3>Step 4: Compare Conditions</h3>
+<p>4.1. Compute mean r for Control vs TeLC recordings.
+4.2. Test: does r differ between conditions?</p>
+<h2>Expected Results</h2>
+<table>
+<thead>
+<tr>
+<th>Direction</th>
+<th>Control r (8 rec)</th>
+<th>TeLC r (15 rec)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>OB→PCx</td>
+<td>0.144</td>
+<td>0.186</td>
+</tr>
+<tr>
+<td>PCx→OB</td>
+<td>0.171</td>
+<td>0.277</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Low r overall (~0.14-0.28) due to domain shift (Thy1-Cre ≠ wildtype).</li>
+<li>TeLC slightly higher than control — counterintuitive.</li>
+<li>Interpretation: domain shift dominates. Without adaptation, the model cannot distinguish control from TeLC.</li>
+<li>Motivates Experiment D (fine-tuning).</li>
+</ul>
+<h2>Troubleshooting</h2>
+<ul>
+<li>If extraction fails for a date: check that the tar.gz was fully extracted. Some dates have nested subdirectories.</li>
+<li>If R² is in the millions: this is the scale mismatch issue. Report Pearson r only for this experiment.</li>
+<li>If bank mapping is wrong: verify against ExperimentCatalog (B=OB, P=PCx for TeLC; varies for Control).</li>
+</ul>
+</body>
+</html>

@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>overview</title>
+
+<style>
+body { font-family: Arial, Helvetica, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 20px; line-height: 1.6; color: #333; }
+h1 { color: #1a1a2e; border-bottom: 2px solid #16213e; padding-bottom: 10px; }
+h2 { color: #16213e; border-bottom: 1px solid #ddd; padding-bottom: 5px; margin-top: 30px; }
+h3 { color: #0f3460; }
+table { border-collapse: collapse; width: 100%; margin: 15px 0; }
+th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }
+th { background-color: #16213e; color: white; }
+tr:nth-child(even) { background-color: #f9f9f9; }
+code { background: #f4f4f4; padding: 2px 6px; border-radius: 3px; font-size: 0.9em; }
+pre { background: #f4f4f4; padding: 15px; border-radius: 5px; overflow-x: auto; }
+blockquote { border-left: 4px solid #16213e; margin: 15px 0; padding: 10px 20px; background: #f9f9f9; }
+</style>
+
+</head>
+<body>
+<h1>Protocol Overview: NeuroGate Cross-Regional Neural Signal Translation</h1>
+<h2>Abstract</h2>
+<p>This collection of protocols describes the complete experimental pipeline for training, evaluating, and validating NeuroGate — a deep learning model for cross-regional neural signal translation. The pipeline spans 4 datasets (3 species), 16 directional pathways, and a causal validation using tetanus toxin (TeLC) perturbation experiments.</p>
+<h2>Theory</h2>
+<p>Brain region A's signal is a function of its intrinsic activity (v_a), input from region B (v_b), and contributions from all other regions f(g):</p>
+<pre><code>A = M(v_a, v_b, f(g))
+</code></pre>
+<p>NeuroGate trained on B→A captures v_b. Adding region C reduces the unexplained f(g). TeLC silencing removes v_b causally, providing ground truth.</p>
+<h2>Protocol Index</h2>
+<h3>Main Training Protocols (4 datasets)</h3>
+<table>
+<thead>
+<tr>
+<th>Protocol</th>
+<th>Species</th>
+<th>Regions</th>
+<th>Pathways</th>
+<th>Sessions/Subjects</th>
+<th>LOSO Folds</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="dataset_PCx1.md">dataset_PCx1.md</a></td>
+<td>Mouse</td>
+<td>OB, PCx</td>
+<td>2</td>
+<td>9 sessions</td>
+<td>9</td>
+</tr>
+<tr>
+<td><a href="dataset_Boran_MTL.md">dataset_Boran_MTL.md</a></td>
+<td>Human</td>
+<td>HPC, Amy, EC</td>
+<td>6</td>
+<td>8-9 subjects</td>
+<td>8-9</td>
+</tr>
+<tr>
+<td><a href="dataset_ECoG.md">dataset_ECoG.md</a></td>
+<td>Human</td>
+<td>F, T, P</td>
+<td>6</td>
+<td>4-6 subjects</td>
+<td>4-6</td>
+</tr>
+<tr>
+<td><a href="dataset_PFC_HPC.md">dataset_PFC_HPC.md</a></td>
+<td>Rat</td>
+<td>PFC, CA1</td>
+<td>2</td>
+<td>13 sessions</td>
+<td>13</td>
+</tr>
+</tbody>
+</table>
+<h3>TeLC Validation Protocols (4 experiments)</h3>
+<table>
+<thead>
+<tr>
+<th>Protocol</th>
+<th>Data</th>
+<th>Has Target?</th>
+<th>Fine-tuned?</th>
+<th>Key Finding</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="experiment_A_telc_ob.md">experiment_A_telc_ob.md</a></td>
+<td>TeLC-OB (4 sess)</td>
+<td>No</td>
+<td>No</td>
+<td>Pred AC +0.16</td>
+</tr>
+<tr>
+<td><a href="experiment_B_telc_pcx.md">experiment_B_telc_pcx.md</a></td>
+<td>TeLC-PCX (8 sess)</td>
+<td>No</td>
+<td>No</td>
+<td>Mixed effects</td>
+</tr>
+<tr>
+<td><a href="experiment_C_thy1_direct.md">experiment_C_thy1_direct.md</a></td>
+<td>THY1-TeLC (23 rec)</td>
+<td>Yes</td>
+<td>No</td>
+<td>Domain shift</td>
+</tr>
+<tr>
+<td><a href="experiment_D_thy1_finetuned.md">experiment_D_thy1_finetuned.md</a></td>
+<td>THY1-TeLC (23 rec)</td>
+<td>Yes</td>
+<td>Yes</td>
+<td><strong>PCx→OB -35%</strong></td>
+</tr>
+</tbody>
+</table>
+<h2>Shared Methods</h2>
+<h3>NeuroGate Architecture</h3>
+<ul>
+<li>U-Net with multi-scale dilated convolutions (d=1,4,16,32) capturing all LFP bands</li>
+<li>SpectroTemporal conditioning encoder (unsupervised signal-adaptive)</li>
+<li>FiLM conditioning via cross-attention gating</li>
+<li>Squeeze-and-Excitation channel attention</li>
+<li>Session-adaptive output scaling</li>
+<li>Per-channel z-score normalization at input</li>
+</ul>
+<h3>Training Protocol (all datasets)</h3>
+<ul>
+<li>Optimizer: AdamW, lr=1e-3, cosine warmup (5 epochs)</li>
+<li>Loss: L1 (MAE)</li>
+<li>Epochs: 80, early stopping patience: 15</li>
+<li>Noise augmentation: Gaussian + Pink + channel/temporal dropout</li>
+<li>LOSO cross-validation with 3 seeds per fold</li>
+</ul>
+<h3>Evaluation Metrics</h3>
+<ul>
+<li>Pearson r (pooled across channels and time)</li>
+<li>R² (1 - SS_res/SS_tot, pooled)</li>
+<li>MSE, MAE</li>
+<li>Reported for both val (within-subject) and test (LOSO held-out)</li>
+</ul>
+<h2>Data Repository</h2>
+<ul>
+<li>Raw data: <code>/data/PCx1/</code>, downloaded from CRCNS</li>
+<li>Preprocessed: <code>/data/PCx1/extracted/</code></li>
+<li>Synthetic predictions (all datasets): <code>/data/synthetic/</code></li>
+<li>TeLC predictions: <code>/data/synthetic/TeLC_experiment/</code> (112 GB)</li>
+<li>Results JSONs: <code>/root/verb-workspace/Nature/results/</code></li>
+<li>Checkpoints: <code>/data/checkpoints/phase_five/</code></li>
+</ul>
+<h2>Citation</h2>
+<p>If using this data or protocol, cite:
+- Bolding KA &amp; Franks KM, Science 2018;361(6407):eaat6904 (PCx1 dataset)
+- Boran E et al., Sci Data 2019;6:78 (Boran MTL dataset)
+- Miller KJ, Miller Library of Electrocorticography (ECoG dataset)</p>
+</body>
+</html>

@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>dataset_ECoG</title>
+
+<style>
+body { font-family: Arial, Helvetica, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 20px; line-height: 1.6; color: #333; }
+h1 { color: #1a1a2e; border-bottom: 2px solid #16213e; padding-bottom: 10px; }
+h2 { color: #16213e; border-bottom: 1px solid #ddd; padding-bottom: 5px; margin-top: 30px; }
+h3 { color: #0f3460; }
+table { border-collapse: collapse; width: 100%; margin: 15px 0; }
+th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }
+th { background-color: #16213e; color: white; }
+tr:nth-child(even) { background-color: #f9f9f9; }
+code { background: #f4f4f4; padding: 2px 6px; border-radius: 3px; font-size: 0.9em; }
+pre { background: #f4f4f4; padding: 15px; border-radius: 5px; overflow-x: auto; }
+blockquote { border-left: 4px solid #16213e; margin: 15px 0; padding: 10px 20px; background: #f9f9f9; }
+</style>
+
+</head>
+<body>
+<h1>Protocol: NeuroGate Training on ECoG — Miller ECoG Library (Motor Imagery)</h1>
+<h2>Abstract</h2>
+<p>This protocol describes the training and evaluation of NeuroGate for cross-regional cortical signal translation using subdural electrocorticography (ECoG) recordings from human subjects performing motor imagery tasks. Three cortical regions (frontal, temporal, parietal) enable 6 directional pathways.</p>
+<h2>Materials</h2>
+<h3>Biological Samples</h3>
+<ul>
+<li>Human subdural ECoG recordings from the Miller ECoG Library</li>
+<li>Experiment: Motor Imagery</li>
+<li>7 subjects (ecog_s00 through ecog_s06)</li>
+<li>Task: Motor imagery paradigm</li>
+</ul>
+<h3>Equipment</h3>
+<ul>
+<li>Recording hardware: Subdural ECoG grid electrodes</li>
+<li>Regions: Frontal, Temporal, Parietal cortex (classified from 3D electrode coordinates)</li>
+<li>Native sampling rate: 1,000 Hz</li>
+<li>Channels per region: 1-44 (variable; depends on grid placement and spatial coverage selection)</li>
+</ul>
+<h3>Software</h3>
+<p>Same as PCx1 protocol.</p>
+<h2>Procedure</h2>
+<h3>Step 1: Data Acquisition and Channel Selection</h3>
+<p>1.1. Data loaded via <code>ECoGAdapter</code> in <code>loso.py</code>.
+1.2. Electrode positions are 3D coordinates from the Miller ECoG Library.
+1.3. Regions assigned based on anatomical labels: frontal, temporal, parietal, occipital, limbic.
+1.4. Channel selection strategy: <code>spatial_coverage</code> (default) — greedy farthest-point sampling using 3D coordinates to maximize spatial coverage within each region.
+1.5. Alternative strategies available: evenly_spaced, variance-based, first-K.</p>
+<h3>Step 2: Pathway Definition</h3>
+<p>2.1. Three cortical regions yield 6 directional pathways:
+   - Frontal → Temporal, Frontal → Parietal
+   - Temporal → Frontal, Temporal → Parietal
+   - Parietal → Frontal, Parietal → Temporal
+2.2. Not all subjects have electrodes in all regions.
+2.3. Overlapping subjects for multi-region (3-way) analysis: 4 (ecog_s01, s02, s05, s06).</p>
+<h3>Step 3: Sliding Window Segmentation</h3>
+<p>3.1. Window size: 5,000 samples (5 seconds at 1kHz).
+3.2. Stride: 2,500 samples (50% overlap).
+3.3. Channel counts vary per subject and region (1-44 channels).</p>
+<h3>Step 4: LOSO Cross-Validation Setup</h3>
+<p>4.1. LOSO across subjects: 4-6 folds per pathway.
+4.2. For fold k:
+   - Training: all other subjects' data
+   - Validation: within-subject split from training subjects
+   - Test: held-out subject k
+4.3. 3 random seeds per fold.</p>
+<h3>Step 5: Model Configuration</h3>
+<p>5.1. Same NeuroGate architecture, with:
+   - Input/output channels: variable per subject (1-44)
+   - Detected at runtime
+5.2. All other hyperparameters identical to ProductionConfig.</p>
+<h3>Step 6: Training</h3>
+<p>6.1. Run: <code>python -m production ecog --ecog-experiment motor_imagery --ecog-source-region frontal --ecog-target-region temporal</code>
+6.2. Repeat for all 6 pathway combinations.</p>
+<h3>Step 7: Prediction Generation</h3>
+<p>7.1. Output: <code>/data/synthetic/ECoG/motor_imagery/{pathway}/fold_{n}_{subject}_{split}/</code></p>
+<h3>Step 8: Evaluation</h3>
+<p>8.1. Same metrics as other protocols.</p>
+<h2>Expected Results</h2>
+<table>
+<thead>
+<tr>
+<th>Pathway</th>
+<th>Test r (mean)</th>
+<th>N subjects</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>F→T</td>
+<td>0.365 ± 0.19</td>
+<td>5</td>
+</tr>
+<tr>
+<td>F→P</td>
+<td>0.429 ± 0.25</td>
+<td>6</td>
+</tr>
+<tr>
+<td>P→F</td>
+<td>0.405 ± 0.25</td>
+<td>6</td>
+</tr>
+<tr>
+<td>P→T</td>
+<td>0.405 ± 0.14</td>
+<td>4</td>
+</tr>
+<tr>
+<td>T→F</td>
+<td>0.336 ± 0.17</td>
+<td>5</td>
+</tr>
+<tr>
+<td>T→P</td>
+<td>0.412 ± 0.16</td>
+<td>4</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Moderate correlations (r=0.34-0.43) reflect the challenge of cross-cortical translation</li>
+<li>ecog_s03 consistently best performer (r&gt;0.77) — likely due to favorable electrode placement</li>
+<li>ecog_s02 consistently worst (r~0.12-0.19) — poor spatial coverage or noisy electrodes</li>
+</ul>
+<h2>Troubleshooting</h2>
+<ul>
+<li>Very few subjects (4-6) per pathway leads to high variance</li>
+<li>Some subjects have as few as 1 channel in a region: model still trains but predictions are noisier</li>
+<li>ecog_s00 appears only in pathways involving parietal (missing temporal electrodes)</li>
+</ul>
+</body>
+</html>

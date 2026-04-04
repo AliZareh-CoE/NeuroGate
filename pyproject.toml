@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neurogate"
+version = "1.0.0"
+description = "Cross-region neural signal translation with conditional U-Net and LOSO cross-validation"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.0",
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "scipy>=1.10",
+    "scikit-learn>=1.3",
+    "tqdm>=4.65",
+]
+
+[project.optional-dependencies]
+dandi = [
+    "pynwb>=2.5",
+    "h5py>=3.9",
+    "dandi>=0.60",
+]
+dev = [
+    "pytest>=7.0",
+    "pytest-cov>=4.0",
+]
+
+[project.scripts]
+neurogate = "production.cli:main"
+
+[tool.setuptools]
+packages = ["production", "production.data", "production.experiments"]
+package-dir = {"production" = "."}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
