@@ -233,7 +233,7 @@ class ProductionConfig:
     # Model architecture (cascading ablation winners)
     base_channels: int = 256
     n_downsample: int = 2
-    cond_mode: str = "cross_attn_gated"
+    cond_mode: str = "film_gated"
     activation: str = "gelu"
     skip_type: str = "add"
     emb_dim: int = 128

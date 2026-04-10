@@ -61,7 +61,9 @@ warnings.filterwarnings("ignore", category=UserWarning, module="torch.distribute
 
 faulthandler.enable()
 
-from .model import NeuroGate, SpectroTemporalEncoder, NoiseAugmentor, SAMPLING_RATE_HZ
+from .model import NeuroGate, SpectroTemporalEncoder, NoiseAugmentor
+
+SAMPLING_RATE_HZ = 1000  # Default fallback; actual rate comes from config
 
 # =============================================================================
 # Constants
@@ -697,25 +699,22 @@ def create_model(config: Dict[str, Any]) -> Tuple[NeuroGate, Optional[SpectroTem
     """
     in_channels = config.get("in_channels", 32)
     out_channels = config.get("out_channels", 32)
-    n_odors = config.get("n_odors", 7)
+    n_conditions = config.get("n_conditions", config.get("n_odors", 0))
 
     model = NeuroGate(
         in_channels=in_channels,
         out_channels=out_channels,
         base=config.get("base_channels", 256),
-        n_odors=n_odors,
+        n_conditions=n_conditions,
         emb_dim=config.get("emb_dim", 128),
         dropout=config.get("dropout", 0.0),
-        attention_type="none",
-        cond_mode=config.get("cond_mode", "cross_attn_gated"),
+        cond_mode=config.get("cond_mode", "film_gated"),
         n_downsample=config.get("n_downsample", 2),
-        conv_type="modern",
         use_se=True,
         conv_kernel_size=config.get("conv_kernel_size", 7),
         dilations=config.get("conv_dilations", (1, 4, 16, 32)),
         use_adaptive_scaling=config.get("use_adaptive_scaling", True),
         activation=config.get("activation", "gelu"),
-        n_heads=config.get("n_heads", 4),
         skip_type=config.get("skip_type", "add"),
         sampling_rate=config.get("sampling_rate", SAMPLING_RATE_HZ),
     )
@@ -723,7 +722,7 @@ def create_model(config: Dict[str, Any]) -> Tuple[NeuroGate, Optional[SpectroTem
     # Create conditioning encoder
     cond_encoder = None
     cond_source = config.get("conditioning_source", "spectro_temporal")
-    cond_mode = config.get("cond_mode", "cross_attn_gated")
+    cond_mode = config.get("cond_mode", "film_gated")
 
     if cond_source == "spectro_temporal" and cond_mode != "none":
         cond_encoder = SpectroTemporalEncoder(
