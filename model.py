@@ -3,30 +3,93 @@
 Production model containing only the validated components from cascading
 ablation and LOSO cross-validation:
 - Modern multi-scale dilated convolutions with SE attention
-- FiLM cross-attention gated conditioning
+- FiLM channel-gated conditioning
 - SpectroTemporal auto-conditioning encoder
 - Session-adaptive output scaling
 - Noise augmentation for training robustness
 
 Weight-compatible with existing LOSO checkpoints.
+
+Example::
+    >>> import torch
+    >>> from production.model import NeuroGate
+    >>> model = NeuroGate(in_channels=32, out_channels=32, base=128)
+    >>> x = torch.randn(1, 32, 5000)
+    >>> y = model(x)
+    >>> y.shape
+    torch.Size([1, 32, 5000])
+    >>> # Identity baseline (residual path only, no U-Net)
+    >>> baseline = model.forward_identity(x)
+    >>> baseline.shape
+    torch.Size([1, 32, 5000])
 """
 from __future__ import annotations
 
+import logging
 import math
-from typing import Optional, Tuple, Union
+import warnings
+from typing import NamedTuple, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
+
+MODEL_VERSION = "1.0.0"
+
+logger = logging.getLogger(__name__)
 
 
 # =============================================================================
-# Constants
+# Output type
 # =============================================================================
-BASE_CHANNELS = 128
-NUM_ODORS = 7
-SAMPLING_RATE_HZ = 1000
-MAX_FREQ_HZ = 100  # LFP frequency limit (gamma band upper bound)
+
+class NeuroGateOutput(NamedTuple):
+    """Structured output from NeuroGate when bottleneck features are requested."""
+    output: torch.Tensor
+    bottleneck: torch.Tensor
+
+
+# =============================================================================
+# Legacy parameter names (accepted with deprecation warning)
+# =============================================================================
+
+_LEGACY_PARAMS = {
+    "n_odors",
+    "use_attention",
+    "attention_type",
+    "conv_type",
+    "adaptive_scaling_mode",
+    "adaptive_scaling_cross_channel",
+    "use_session_stats",
+    "session_emb_dim",
+    "session_use_spectral",
+    "use_session_embedding",
+    "n_sessions",
+    "n_heads",
+}
+
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
+def _normalize_cond_mode(cond_mode: str) -> str:
+    """Map legacy cond_mode names to canonical names.
+
+    ``"cross_attn_gated"`` is renamed to ``"film_gated"`` to accurately
+    describe the operation (elementwise channel-gated FiLM modulation,
+    not cross-attention).
+    """
+    if cond_mode == "cross_attn_gated":
+        warnings.warn(
+            "cond_mode='cross_attn_gated' is deprecated, use 'film_gated' instead. "
+            "The operation is elementwise channel-gated modulation, not cross-attention.",
+            FutureWarning,
+            stacklevel=3,
+        )
+        return "film_gated"
+    return cond_mode
 
 
 # =============================================================================
@@ -43,11 +106,11 @@ def get_activation(name: str) -> nn.Module:
         PyTorch activation module
     """
     activations = {
-        "relu": nn.ReLU(inplace=True),
-        "leaky_relu": nn.LeakyReLU(0.2, inplace=True),
+        "relu": nn.ReLU(inplace=False),
+        "leaky_relu": nn.LeakyReLU(0.2, inplace=False),
         "gelu": nn.GELU(),
-        "silu": nn.SiLU(inplace=True),
-        "mish": nn.Mish(inplace=True),
+        "silu": nn.SiLU(inplace=False),
+        "mish": nn.Mish(inplace=False),
     }
     if name not in activations:
         raise ValueError(f"Unknown activation: {name}. Available: {list(activations.keys())}")
@@ -59,19 +122,28 @@ def get_activation(name: str) -> nn.Module:
 # =============================================================================
 
 class FiLM(nn.Module):
-    """Feature-wise Linear Modulation for conditional generation.
+    """Elementwise channel-gated modulation (FiLM) for conditional generation.
+
+    Despite the legacy name "cross_attn_gated", the actual operation is:
+    1. Project the conditioning embedding to query/key/value spaces
+    2. Compute element-wise scaled dot product (NOT multi-head attention)
+    3. Apply a learned sigmoid gate from the embedding
+    4. Add the gated result as a residual
+
+    This is a channel-wise FiLM modulation with a learned gate, not
+    cross-attention in the traditional transformer sense.
 
     Supported modes:
         - 'none': Bypass mode (unconditional)
-        - 'cross_attn_gated': Cross-attention with output gating (default)
+        - 'film_gated': Elementwise channel-gated modulation with learned gate (default)
     """
-    def __init__(self, channels: int, emb_dim: int, cond_mode: str = "cross_attn_gated"):
+    def __init__(self, channels: int, emb_dim: int, cond_mode: str = "film_gated"):
         super().__init__()
-        self.cond_mode = cond_mode
+        self.cond_mode = _normalize_cond_mode(cond_mode)
         self.channels = channels
         self.emb_dim = emb_dim
 
-        if cond_mode == "cross_attn_gated":
+        if self.cond_mode == "film_gated":
             self.q_proj = nn.Conv1d(channels, channels, 1)
             self.k_proj = nn.Linear(emb_dim, channels)
             self.v_proj = nn.Linear(emb_dim, channels)
@@ -81,8 +153,10 @@ class FiLM(nn.Module):
                 nn.Linear(emb_dim, channels),
                 nn.Sigmoid(),
             )
-        elif cond_mode != "none":
-            raise ValueError(f"Unknown cond_mode: {cond_mode}. Supported: 'none', 'cross_attn_gated'")
+        elif self.cond_mode != "none":
+            raise ValueError(
+                f"Unknown cond_mode: {self.cond_mode}. Supported: 'none', 'film_gated'"
+            )
 
     def forward(self, x: torch.Tensor, emb: Optional[torch.Tensor] = None) -> torch.Tensor:
         if self.cond_mode == "none" or emb is None:
@@ -191,8 +265,16 @@ class MultiScaleDilatedConv1d(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         weights = F.softmax(self.scale_weights, dim=0)
-        branch_outputs = torch.stack([b(x) for b in self.branches], dim=0)
-        return torch.einsum('n,nbct->bct', weights, branch_outputs)
+        branch_outputs = [b(x) for b in self.branches]
+        # Assert all branches produced the same shape
+        ref_shape = branch_outputs[0].shape
+        for i, bo in enumerate(branch_outputs[1:], 1):
+            assert bo.shape == ref_shape, (
+                f"MultiScaleDilatedConv1d branch {i} shape {bo.shape} != "
+                f"branch 0 shape {ref_shape}. Check dilation/padding config."
+            )
+        stacked = torch.stack(branch_outputs, dim=0)
+        return torch.einsum('n,nbct->bct', weights, stacked)
 
 
 # =============================================================================
@@ -215,12 +297,13 @@ class ModernConvBlock(nn.Module):
         downsample: bool = False,
         dropout: float = 0.0,
         norm_type: str = "batch",
-        cond_mode: str = "cross_attn_gated",
+        cond_mode: str = "film_gated",
         use_se: bool = True,
         kernel_size: int = 7,
         dilations: Tuple[int, ...] = (1, 4, 16, 32),
     ):
         super().__init__()
+        cond_mode = _normalize_cond_mode(cond_mode)
         stride = 2 if downsample else 1
         self.use_se = use_se
 
@@ -280,13 +363,14 @@ class ModernUpBlock(nn.Module):
         emb_dim: int,
         dropout: float = 0.0,
         norm_type: str = "batch",
-        cond_mode: str = "cross_attn_gated",
+        cond_mode: str = "film_gated",
         use_se: bool = True,
         kernel_size: int = 7,
         dilations: Tuple[int, ...] = (1, 4, 16, 32),
         skip_type: str = "concat",
     ):
         super().__init__()
+        cond_mode = _normalize_cond_mode(cond_mode)
         self.skip_type = skip_type
         self.up = nn.ConvTranspose1d(in_c, out_c, kernel_size=4, stride=2, padding=1)
 
@@ -315,6 +399,10 @@ class ModernUpBlock(nn.Module):
     def forward(self, x: torch.Tensor, skip: torch.Tensor, emb: Optional[torch.Tensor] = None) -> torch.Tensor:
         x = self.up(x)
         if x.shape[-1] != skip.shape[-1]:
+            logger.warning(
+                "Skip connection shape mismatch: upsampled %s vs skip %s, cropping to align.",
+                x.shape, skip.shape,
+            )
             if x.shape[-1] < skip.shape[-1]:
                 diff = skip.shape[-1] - x.shape[-1]
                 start = diff // 2
@@ -402,7 +490,7 @@ class SpectroTemporalEncoder(nn.Module):
     2. Temporal Branch: Multi-scale dilated convolutions for transient shapes
 
     The outputs are concatenated to produce a latent 'style' embedding
-    that can be fused with the odor embedding for FiLM conditioning.
+    that can be fused with the condition embedding for FiLM conditioning.
     """
     def __init__(
         self,
@@ -412,8 +500,8 @@ class SpectroTemporalEncoder(nn.Module):
         temporal_hidden: int = 64,
         temporal_dilations: Tuple[int, ...] = (1, 4, 16),
         temporal_kernel: int = 7,
-        sample_rate: float = SAMPLING_RATE_HZ,
-        max_freq: float = MAX_FREQ_HZ,
+        sample_rate: float = 1000.0,
+        max_freq: float = 100.0,
         dropout: float = 0.1,
     ):
         super().__init__()
@@ -466,15 +554,14 @@ class SpectroTemporalEncoder(nn.Module):
         )
         self.output_proj = nn.Linear(emb_dim, emb_dim)
 
-        # Cache for frequency band masks
-        self._freq_masks: Optional[torch.Tensor] = None
-        self._cached_length: int = 0
+        # Cache for frequency band masks (non-persistent buffer)
+        self.register_buffer("_freq_masks", torch.empty(0), persistent=False)
+        self._cached_T: int = 0
 
-    def _build_freq_masks(self, T: int, device: torch.device) -> torch.Tensor:
+    def _build_freq_masks(self, T: int) -> torch.Tensor:
         """Build frequency band masks for spectral analysis."""
-        n_fft = T // 2 + 1
-        if self._freq_masks is not None and self._cached_length == n_fft:
-            return self._freq_masks.to(device)
+        if self._freq_masks.numel() > 0 and self._cached_T == T:
+            return self._freq_masks
 
         freqs = torch.fft.rfftfreq(T, d=1.0 / self.sample_rate)
 
@@ -487,25 +574,26 @@ class SpectroTemporalEncoder(nn.Module):
         for i in range(self.n_freq_bands):
             low = band_edges[i]
             high = band_edges[i + 1]
-            mask = torch.sigmoid((freqs - low) * 2) * torch.sigmoid((high - freqs) * 2)
+            slope = 2.0 / max((high - low).item(), 0.1)
+            mask = torch.sigmoid((freqs - low) * slope) * torch.sigmoid((high - freqs) * slope)
             mask = mask / (mask.sum() + 1e-8)
             masks.append(mask)
 
         self._freq_masks = torch.stack(masks, dim=0)
-        self._cached_length = n_fft
-        return self._freq_masks.to(device)
+        self._cached_T = T
+        return self._freq_masks
 
     def _spectral_forward(self, x: torch.Tensor) -> torch.Tensor:
         """Compute spectral branch embedding. Input: [B, C, T] -> [B, emb_dim // 2]"""
-        B, C, T = x.shape
-        device = x.device
+        T = x.shape[-1]
 
-        masks = self._build_freq_masks(T, device)
+        masks = self._build_freq_masks(T)
+        masks = masks.to(x.device)
         x_fft = torch.fft.rfft(x.float(), dim=-1)
         power = x_fft.abs().square()
         band_power = torch.einsum('bcf,kf->bck', power, masks)
         band_power_log = torch.log(band_power + 1e-10)
-        band_flat = band_power_log.reshape(B, -1)
+        band_flat = band_power_log.reshape(x.shape[0], -1)
         return self.spectral_encoder(band_flat.to(self._param_dtype))
 
     def _temporal_forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -524,43 +612,54 @@ class SpectroTemporalEncoder(nn.Module):
     def _param_dtype(self) -> torch.dtype:
         return next(self.parameters()).dtype
 
-    @torch.amp.autocast('cuda', enabled=False)
     def forward(
         self,
         x: torch.Tensor,
-        odor_emb: Optional[torch.Tensor] = None,
+        cond_emb: Optional[torch.Tensor] = None,
+        **kwargs,
     ) -> torch.Tensor:
         """Compute spectro-temporal style embedding.
 
         Args:
             x: Input signal [B, C, T]
-            odor_emb: Optional odor embedding to fuse with [B, emb_dim]
+            cond_emb: Optional condition embedding to fuse with [B, emb_dim]
+            **kwargs: Accepts deprecated ``odor_emb`` keyword for backwards compat.
 
         Returns:
             Style embedding [B, emb_dim]
         """
+        # Handle deprecated odor_emb kwarg
+        if "odor_emb" in kwargs:
+            warnings.warn(
+                "odor_emb is deprecated, use cond_emb instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            if cond_emb is None:
+                cond_emb = kwargs.pop("odor_emb")
+            else:
+                kwargs.pop("odor_emb")
+
         original_dtype = x.dtype
         param_dtype = self._param_dtype
 
-        # Clone to avoid autograd inplace errors
-        x = x.clone()
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            x_float = x.float()
+            spectral_emb = self._spectral_forward(x_float)
 
-        x_float = x.float()
-        spectral_emb = self._spectral_forward(x_float)
+            x_param = x.to(param_dtype)
+            temporal_emb = self._temporal_forward(x_param)
 
-        x_param = x.to(param_dtype)
-        temporal_emb = self._temporal_forward(x_param)
+            spectral_emb = spectral_emb.to(param_dtype)
+            temporal_emb = temporal_emb.to(param_dtype)
 
-        spectral_emb = spectral_emb.to(param_dtype)
-        temporal_emb = temporal_emb.to(param_dtype)
+            style_emb = torch.cat([spectral_emb, temporal_emb], dim=-1)
 
-        style_emb = torch.cat([spectral_emb, temporal_emb], dim=-1)
+            gate = self.output_gate(style_emb)
+            style_emb = self.output_proj(style_emb) * gate
 
-        gate = self.output_gate(style_emb)
-        style_emb = self.output_proj(style_emb) * gate
-
-        if odor_emb is not None:
-            style_emb = style_emb + odor_emb.to(param_dtype)
+            if cond_emb is not None:
+                style_emb = style_emb + cond_emb.to(param_dtype)
 
         return style_emb.to(original_dtype)
 
@@ -610,7 +709,7 @@ class NoiseAugmentor(nn.Module):
         pink_filter = pink_filter / pink_filter.max()
         pink_freq = white * pink_filter
         pink = torch.fft.irfft(pink_freq, n=T)
-        pink = pink / (pink.std() + 1e-6)
+        pink = pink / (pink.std(dim=-1, keepdim=True) + 1e-6)
         return pink
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -620,7 +719,7 @@ class NoiseAugmentor(nn.Module):
         B, C, T = x.shape
         device = x.device
         dtype = x.dtype
-        data_std = x.std().clamp(min=1e-6)
+        data_std = x.std(dim=-1, keepdim=True).clamp(min=1e-6)
 
         if self.gaussian_std > 0:
             noise = torch.randn_like(x) * self.gaussian_std * data_std
@@ -649,74 +748,89 @@ class NeuroGate(nn.Module):
     """Conditional U-Net for neural signal translation with FiLM modulation.
 
     Production version using modern convolutions (multi-scale dilated + SE),
-    cross-attention gated FiLM conditioning, and session-adaptive output scaling.
+    channel-gated FiLM conditioning, and session-adaptive output scaling.
 
     Architecture:
         Input [B, C, T]
           -> Per-channel z-score normalization
           -> Encoder (ModernConvBlock x n_downsample, with skip connections)
-          -> Bottleneck (Conv1d + GELU + Conv1d + GELU)
-          -> Decoder (ModernUpBlock x n_downsample, with additive skips)
+          -> Bottleneck (Conv1d + activation + Conv1d + activation)
+          -> Decoder (ModernUpBlock x n_downsample, with skips)
           -> Output Conv1d
-          -> Residual connection (output = normalized_input + delta)
-          -> Session-adaptive scaling
+          -> Residual connection (configurable via residual_mode)
+          -> Session-adaptive scaling (optional)
         Output [B, C_out, T]
     """
     def __init__(
         self,
         in_channels: int = 32,
         out_channels: int = 32,
-        base: int = BASE_CHANNELS,
-        n_odors: int = NUM_ODORS,
+        base: int = 128,
+        n_conditions: int = 0,
         emb_dim: int = 128,
         dropout: float = 0.0,
-        use_attention: bool = True,
-        attention_type: str = "none",
         norm_type: str = "batch",
-        cond_mode: str = "cross_attn_gated",
+        cond_mode: str = "film_gated",
         n_downsample: int = 2,
-        conv_type: str = "modern",
         use_se: bool = True,
         conv_kernel_size: int = 7,
         dilations: Tuple[int, ...] = (1, 4, 16, 32),
         use_adaptive_scaling: bool = False,
-        adaptive_scaling_mode: str = "scalar",
-        adaptive_scaling_cross_channel: bool = False,
-        use_session_stats: bool = False,
-        session_emb_dim: int = 32,
-        session_use_spectral: bool = False,
-        use_session_embedding: bool = False,
-        n_sessions: int = 0,
         activation: str = "relu",
-        n_heads: int = 4,
         skip_type: str = "add",
         sampling_rate: float = 1000.0,
+        residual_mode: str = "learned",
+        bottleneck_use_film: bool = False,
+        **legacy_kwargs,
     ):
         super().__init__()
+
+        # Handle legacy kwargs
+        if "n_odors" in legacy_kwargs:
+            warnings.warn(
+                "n_odors is deprecated, use n_conditions instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            if n_conditions == 0:
+                n_conditions = legacy_kwargs.pop("n_odors")
+            else:
+                legacy_kwargs.pop("n_odors")
+
+        for key in list(legacy_kwargs.keys()):
+            if key in _LEGACY_PARAMS:
+                warnings.warn(
+                    f"Parameter '{key}' is deprecated and ignored.",
+                    FutureWarning,
+                    stacklevel=2,
+                )
+                legacy_kwargs.pop(key)
+
+        if legacy_kwargs:
+            raise TypeError(
+                f"Unknown keyword arguments: {list(legacy_kwargs.keys())}"
+            )
+
+        cond_mode = _normalize_cond_mode(cond_mode)
+
         self.cond_mode = cond_mode
         self.emb_dim = emb_dim
-        self.attention_type = attention_type
-        self.conv_type = conv_type
         self.n_downsample = n_downsample
-        self.use_session_stats = use_session_stats
-        self.use_session_embedding = use_session_embedding
-        self.session_emb_dim = session_emb_dim
-        self.n_sessions = n_sessions
         self.activation_name = activation
-        self.n_heads = n_heads
         self.skip_type = skip_type
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.base = base
+        self.use_adaptive_scaling = use_adaptive_scaling
+        self.residual_mode = residual_mode
+        self.bottleneck_use_film = bottleneck_use_film
+        self.sampling_rate = sampling_rate
 
         # Conditioning embedding
-        if cond_mode != "none":
-            self.embed = nn.Embedding(n_odors, emb_dim)
+        if n_conditions > 0 and cond_mode != "none":
+            self.embed = nn.Embedding(n_conditions, emb_dim)
         else:
             self.embed = None
-
-        # Session conditioning (not used in production config, kept for compat)
-        self.session_stats_encoder = None
-        self.session_proj = None
-        self.session_embed = None
-        self.session_embed_proj = None
 
         # Channel progression: base -> base*2 -> base*4 -> ... up to base*8 max
         channels = [base]
@@ -758,7 +872,7 @@ class NeuroGate(nn.Module):
                 )
             )
 
-        # Bottleneck (no attention in production config)
+        # Bottleneck
         bottleneck_ch = channels[n_downsample]
         self.mid = nn.Sequential(
             nn.Conv1d(bottleneck_ch, bottleneck_ch, kernel_size=3, padding=1),
@@ -766,6 +880,10 @@ class NeuroGate(nn.Module):
             nn.Conv1d(bottleneck_ch, bottleneck_ch, kernel_size=3, padding=1),
             get_activation(activation),
         )
+
+        # Optional FiLM on bottleneck
+        if bottleneck_use_film:
+            self.mid_film = FiLM(bottleneck_ch, emb_dim, cond_mode=cond_mode)
 
         self.outc = nn.Conv1d(channels[0], out_channels, kernel_size=3, padding=1)
 
@@ -779,53 +897,65 @@ class NeuroGate(nn.Module):
         nn.init.zeros_(self.outc.bias)
 
         # Session-adaptive output scaling
-        self.use_adaptive_scaling = use_adaptive_scaling
-        self.adaptive_scaling_mode = adaptive_scaling_mode
         if use_adaptive_scaling:
             self.adaptive_scaler = SessionAdaptiveScaling(
                 n_channels=out_channels,
                 n_input_channels=in_channels,
             )
 
-        # Store for inspection
-        self.in_channels = in_channels
-        self.out_channels = out_channels
-        self.base = base
-        self.use_attention = use_attention
-
         # Gradient checkpointing
         self.gradient_checkpointing = False
+
+    def __repr__(self) -> str:
+        return (
+            f"NeuroGate(in={self.in_channels}, out={self.out_channels}, "
+            f"base={self.base}, downs={self.n_downsample}, "
+            f"cond={self.cond_mode}, skip={self.skip_type}, "
+            f"residual={self.residual_mode})"
+        )
 
     def set_gradient_checkpointing(self, enable: bool = True):
         """Enable/disable gradient checkpointing for memory efficiency."""
         self.gradient_checkpointing = enable
 
-    def enable_adabn(self):
+    def enable_adabn(self, reset: bool = True):
         """Enable Adaptive Batch Normalization for domain adaptation.
 
         Sets all BatchNorm layers to compute statistics from the current batch
         instead of using running statistics, allowing adaptation to new sessions.
+
+        Args:
+            reset: If True, reset running statistics buffers.
         """
         for module in self.modules():
             if isinstance(module, nn.BatchNorm1d):
-                module.training = True
-                module.reset_running_stats()
+                module.track_running_stats = False
+                if reset:
+                    module.reset_running_stats()
 
     def disable_adabn(self):
         """Disable Adaptive Batch Normalization, restore normal inference behavior."""
         for module in self.modules():
             if isinstance(module, nn.BatchNorm1d):
-                module.training = False
+                module.track_running_stats = True
 
     def calibrate_bn_stats(self, dataloader, device: torch.device, max_batches: int = 50):
         """Calibrate BatchNorm running statistics on a new session/domain.
+
+        Runs forward passes in eval mode with only BN layers set to train,
+        so that running stats are updated but dropout/etc. remain in eval mode.
 
         Args:
             dataloader: DataLoader for the new session/domain
             device: Device to run on
             max_batches: Maximum batches for calibration
         """
-        self.train()
+        self.eval()
+        # Set only BN modules to train mode for stats accumulation
+        for module in self.modules():
+            if isinstance(module, nn.BatchNorm1d):
+                module.train()
+
         with torch.no_grad():
             for i, batch in enumerate(dataloader):
                 if i >= max_batches:
@@ -836,50 +966,137 @@ class NeuroGate(nn.Module):
                     x = batch
                 x = x.to(device)
                 _ = self(x)
+
         self.eval()
+
+    def forward_identity(self, ob: torch.Tensor) -> torch.Tensor:
+        """Identity baseline: z-score normalize, then apply only the residual path.
+
+        Bypasses the U-Net entirely. Useful for measuring how much the
+        network improves over the residual-only baseline.
+
+        Args:
+            ob: Input signal [B, C, T]
+
+        Returns:
+            Residual-path-only output [B, C_out, T]
+        """
+        ob = (ob - ob.mean(dim=-1, keepdim=True)) / (ob.std(dim=-1, keepdim=True) + 1e-8)
+        if self.use_residual:
+            return ob
+        else:
+            return self.residual_conv(ob)
+
+    def load_state_dict_with_migration(
+        self,
+        state_dict: dict,
+        strict: bool = True,
+    ):
+        """Load a state_dict with automatic migration for legacy checkpoints.
+
+        If the checkpoint contains ``embed.weight`` but this model has no
+        embed layer (n_conditions=0), those keys are stripped with a warning
+        instead of raising an error.
+
+        Args:
+            state_dict: The state dict to load.
+            strict: Whether to strictly enforce key matching (after migration).
+        """
+        keys_to_remove = []
+        if self.embed is None:
+            for key in list(state_dict.keys()):
+                if key.startswith("embed."):
+                    keys_to_remove.append(key)
+
+        if keys_to_remove:
+            warnings.warn(
+                f"Stripping {len(keys_to_remove)} embed keys from state_dict "
+                f"(model has no embed layer): {keys_to_remove}",
+                UserWarning,
+                stacklevel=2,
+            )
+            for key in keys_to_remove:
+                del state_dict[key]
+
+        return super().load_state_dict(state_dict, strict=strict)
 
     def forward(
         self,
         ob: torch.Tensor,
-        odor_ids: Optional[torch.Tensor] = None,
+        condition_ids: Optional[torch.Tensor] = None,
         cond_emb: Optional[torch.Tensor] = None,
-        session_ids: Optional[torch.Tensor] = None,
         return_bottleneck: bool = False,
         return_bottleneck_temporal: bool = False,
-    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-        """Forward pass.
+        session_mean: Optional[torch.Tensor] = None,
+        session_std: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> Union[torch.Tensor, NeuroGateOutput]:
+        """Forward pass through the NeuroGate U-Net.
+
+        The model operates in z-scored space: the input is per-channel z-score
+        normalized before entering the U-Net, and the output is in the same
+        normalized space. When ``session_mean`` and ``session_std`` are provided,
+        they are used for normalization instead of per-segment statistics.
+
+        The residual path is controlled by ``residual_mode``:
+        - ``"learned"``: ``out = residual(ob_norm) + delta`` (default)
+        - ``"none"``: ``out = delta`` (no residual)
 
         Args:
             ob: Input signal [B, C, T]
-            odor_ids: Odor class indices [B] for conditioning
-            cond_emb: External conditioning embedding [B, emb_dim] (overrides odor_ids)
-            session_ids: Session indices [B] (unused in production config)
-            return_bottleneck: If True, also return pooled bottleneck features [B, C_bottleneck]
-            return_bottleneck_temporal: If True, return unpooled bottleneck [B, C_bottleneck, T']
+            condition_ids: Condition class indices [B] for conditioning
+            cond_emb: External conditioning embedding [B, emb_dim] (overrides condition_ids)
+            return_bottleneck: If True, return NeuroGateOutput with pooled bottleneck [B, C_b]
+            return_bottleneck_temporal: If True, return NeuroGateOutput with unpooled bottleneck [B, C_b, T']
+            session_mean: Per-channel mean [B, C, 1] for session-level normalization
+            session_std: Per-channel std [B, C, 1] for session-level normalization
+            **kwargs: Accepts deprecated ``odor_ids`` and ``session_ids`` for backwards compat.
 
         Returns:
-            Predicted signal [B, C_out, T], optionally with bottleneck features
+            Predicted signal [B, C_out, T], or NeuroGateOutput if bottleneck requested.
         """
+        # Handle deprecated kwargs
+        if "odor_ids" in kwargs:
+            warnings.warn(
+                "odor_ids is deprecated, use condition_ids instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            if condition_ids is None:
+                condition_ids = kwargs.pop("odor_ids")
+            else:
+                kwargs.pop("odor_ids")
+
+        if "session_ids" in kwargs:
+            warnings.warn(
+                "session_ids is deprecated and ignored.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            kwargs.pop("session_ids")
+
         # Save raw input for adaptive scaling
         raw_input = ob
 
         # Per-channel z-score normalization
-        ob = (ob - ob.mean(dim=-1, keepdim=True)) / (ob.std(dim=-1, keepdim=True) + 1e-8)
+        if session_mean is not None and session_std is not None:
+            ob = (ob - session_mean) / (session_std + 1e-8)
+        else:
+            ob = (ob - ob.mean(dim=-1, keepdim=True)) / (ob.std(dim=-1, keepdim=True) + 1e-8)
 
         # Get conditioning embedding
         if cond_emb is not None:
             emb = cond_emb
-        elif self.embed is not None and odor_ids is not None:
-            emb = self.embed(odor_ids)
+        elif self.embed is not None and condition_ids is not None:
+            emb = self.embed(condition_ids)
         else:
             emb = None
 
         # Encoder path with skip connections
         if self.gradient_checkpointing and self.training:
-            from torch.utils.checkpoint import checkpoint
-            skips = [checkpoint(self.inc, ob, emb, use_reentrant=False)]
+            skips = [torch_checkpoint(self.inc, ob, emb, use_reentrant=False)]
             for encoder in self.encoders:
-                skips.append(checkpoint(encoder, skips[-1], emb, use_reentrant=False))
+                skips.append(torch_checkpoint(encoder, skips[-1], emb, use_reentrant=False))
         else:
             skips = [self.inc(ob, emb)]
             for encoder in self.encoders:
@@ -887,6 +1104,10 @@ class NeuroGate(nn.Module):
 
         # Bottleneck
         bottleneck = self.mid(skips[-1])
+
+        # Optional FiLM on bottleneck
+        if self.bottleneck_use_film and emb is not None:
+            bottleneck = self.mid_film(bottleneck, emb)
 
         # Optionally extract bottleneck features
         if return_bottleneck_temporal:
@@ -899,10 +1120,9 @@ class NeuroGate(nn.Module):
         # Decoder path with skip connections (reverse order)
         x = bottleneck
         if self.gradient_checkpointing and self.training:
-            from torch.utils.checkpoint import checkpoint
             for i, decoder in enumerate(self.decoders):
                 skip_idx = self.n_downsample - i - 1
-                x = checkpoint(decoder, x, skips[skip_idx], emb, use_reentrant=False)
+                x = torch_checkpoint(decoder, x, skips[skip_idx], emb, use_reentrant=False)
         else:
             for i, decoder in enumerate(self.decoders):
                 skip_idx = self.n_downsample - i - 1
@@ -911,7 +1131,9 @@ class NeuroGate(nn.Module):
         delta = self.outc(x)
 
         # Residual connection
-        if self.use_residual:
+        if self.residual_mode == "none":
+            out = delta
+        elif self.use_residual:
             out = ob + delta
         else:
             out = self.residual_conv(ob) + delta
@@ -921,5 +1143,5 @@ class NeuroGate(nn.Module):
             out = self.adaptive_scaler(out, raw_input)
 
         if return_bottleneck or return_bottleneck_temporal:
-            return out, bottleneck_features
+            return NeuroGateOutput(output=out, bottleneck=bottleneck_features)
         return out
