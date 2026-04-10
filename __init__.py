@@ -11,6 +11,7 @@ from .config import ProductionConfig, DatasetConfig, DATASET_CONFIGS, get_datase
 from .loso import LOSOConfig, run_loso, get_adapter, DatasetAdapter
 from .model import (
     NeuroGate,
+    NeuroGateOutput,
     SpectroTemporalEncoder,
     NoiseAugmentor,
     SessionAdaptiveScaling,
@@ -18,10 +19,7 @@ from .model import (
     ModernConvBlock,
     ModernUpBlock,
     get_activation,
-    BASE_CHANNELS,
-    NUM_ODORS,
-    SAMPLING_RATE_HZ,
-    MAX_FREQ_HZ,
+    MODEL_VERSION,
 )
 
 __all__ = [
@@ -44,9 +42,8 @@ __all__ = [
     "ModernConvBlock",
     "ModernUpBlock",
     "get_activation",
+    # Output types
+    "NeuroGateOutput",
     # Constants
-    "BASE_CHANNELS",
-    "NUM_ODORS",
-    "SAMPLING_RATE_HZ",
-    "MAX_FREQ_HZ",
+    "MODEL_VERSION",
 ]
